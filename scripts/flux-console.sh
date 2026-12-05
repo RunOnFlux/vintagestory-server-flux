@@ -47,7 +47,7 @@ while [ "${waited}" -lt "${limit}" ]; do
   size="$(wc -c <"${log}")"
   # A server that restarted rewrote the log: start over from its beginning.
   [ "${size}" -lt "${before}" ] && before=0
-  if [ "${acked}" = "0" ] && tail -c +$((before + 1)) "${log}" | grep -q 'Handling Console Command'; then
+  if [ "${acked}" = "0" ] && grep -q 'Handling Console Command' < <(tail -c +$((before + 1)) "${log}"); then
     acked=1
   fi
   if [ "${size}" = "${last}" ]; then
