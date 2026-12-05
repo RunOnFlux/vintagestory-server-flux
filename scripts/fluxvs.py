@@ -1664,7 +1664,8 @@ def crash_backup_to_replace(backups, crash, now=None):
     ends the run of crashes, and everything older is kept) and younger than CRASH_RUN_SECONDS."""
     if not crash or not backups:
         return None
-    prev = (read_json(CRASH_BACKUP, {}) or {}).get("file")
+    rec = read_json(CRASH_BACKUP, {})
+    prev = rec.get("file") if isinstance(rec, dict) else None
     newest = backups[0]
     if prev and newest["file"] == prev and newest["label"] != "before-restore" \
             and (now or time.time()) - newest["created"] < CRASH_RUN_SECONDS:
