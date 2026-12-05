@@ -59,6 +59,12 @@ if ! request="$(flux_version_request "${VS_VERSION:-}")"; then
 fi
 flux_log "flux-entrypoint starting (image ${FLUX_IMAGE_VERSION:-dev}, Vintage Story ${request}, port ${VS_PORT:-42420} tcp+udp)"
 
+# Whether the next start follows a crash: the start backup after one replaces the previous
+# after-crash backup instead of rotating an older one away (fluxvs.py cmd_backup). A container
+# that gave up with 42 left "crashed" in state.json, read here before anything rewrites it.
+after_crash=0
+grep -q '"state": "crashed"' "${FLUX_STATE_FILE}" 2>/dev/null && after_crash=1
+
 server_pid=""
 helpers=()
 terminating=0
@@ -210,7 +216,7 @@ start_generation() {
     return 1
   fi
   "${PY[@]}" ensure-mods 2>&1 | while IFS= read -r line; do flux_log "${line}"; done
-  "${PY[@]}" backup start 2>&1 | while IFS= read -r line; do flux_log "${line}"; done
+  FLUX_START_AFTER_CRASH="${after_crash}" "${PY[@]}" backup start 2>&1 | while IFS= read -r line; do flux_log "${line}"; done
   [ "${terminating}" = "1" ] && return 2
 
   write_state starting "The world is loading."
@@ -310,7 +316,9 @@ while true; do
   fi
   [ -z "${reason}" ] && reason="the server ended on its own"
 
+  after_crash=0
   if flux_restart_counts "${reason}"; then
+    after_crash=1
     now="$(date -u +%s)"
     read -r -a restart_history <<<"$(flux_restarts_in_window "${now}" "${FLUX_RESTART_WINDOW}" "${restart_history[@]}")"
     restart_history+=("${now}")

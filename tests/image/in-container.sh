@@ -117,9 +117,24 @@ check "the old world stays" "0" "$(status test -f "${d}/Saves/default.vcdbs")"
 check "the new world's size" "256000" "$(json 'd["MapSizeX"]' <"${d}/serverconfig.json")"
 
 # A crash: the server comes back in place.
+n0="$(flux-vs backups | json 'len(d["backups"])')"
 gen="$(cat /tmp/flux-generation)"
 pkill -KILL -f '^dotnet VintagestoryServer\.dll --dataPath '
 check "a crash is restarted in place" "0" "$(status wait_for '[ "$(cat /tmp/flux-generation)" != "${gen}" ] && grep -q "\"state\": \"running\"" ${d}/flux/state.json' 30)"
+
+# More crashes in a row: the start after the first one made a backup, each start after the next
+# ones replaces it, so the older backups are never rotated away (a crash on every join rotated a
+# server's 8 away in a day).
+cur="${d}/Saves/$(flux-vs worlds | json 'd["current"]')"
+for _ in 1 2 3; do
+  touch "${cur}"
+  gen="$(cat /tmp/flux-generation)"
+  pkill -KILL -f '^dotnet VintagestoryServer\.dll --dataPath '
+  wait_for '[ "$(cat /tmp/flux-generation)" != "${gen}" ] && grep -q "\"state\": \"running\"" ${d}/flux/state.json' 30
+done
+check "a run of crashes adds one backup" "$((n0 + 1))" "$(flux-vs backups | json 'len(d["backups"])')"
+check "and remembers it" "0" "$(status test -f "${d}/flux/crash-backup.json")"
+check "each start after a crash replaced the last" "3" "$(grep -c 'the server is restarting after crashes' /tmp/sup.log)"
 
 # A restore: back to the default world.
 bk="$(flux-vs backups | json '[x["file"] for x in d["backups"] if x["label"] == "manual"][0]')"
