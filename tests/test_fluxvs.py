@@ -453,6 +453,114 @@ class Backups(Base):
         self.vs._move_old_backups()
         self.assertEqual(os.listdir(self.vs.BACKUP_DIR), ["20260101-010000-every-6h.tar.gz"])
 
+    def test_a_start_after_a_crash_is_what_the_supervisor_says(self):
+        f = self.vs.start_follows_crash
+        self.assertTrue(f({"FLUX_START_AFTER_CRASH": "1"}))
+        self.assertFalse(f({"FLUX_START_AFTER_CRASH": "0"}))
+        self.assertFalse(f({}))
+
+    def _crash_loop_world(self):
+        os.makedirs(self.vs.SAVES, exist_ok=True)
+        self.save = os.path.join(self.vs.SAVES, "default.vcdbs")
+        self.vs.running = lambda: False
+        # Unique names without waiting a second between backups.
+        stamps = iter(f"20261205-{i:06d}" for i in range(100, 200))
+        real = self.vs.time.strftime
+        self.addCleanup(setattr, self.vs.time, "strftime", real)
+        self.vs.time.strftime = lambda fmt, *a: next(stamps) if fmt == "%Y%m%d-%H%M%S" else real(fmt, *a)
+
+    def _start(self, state, why="start"):
+        # The game saves the world on every shutdown, a crash included.
+        with open(self.save, "a") as f:
+            f.write("x")
+        self.starts = getattr(self, "starts", 0) + 1
+        future = time.time() + 1000 + self.starts * 100
+        os.utime(self.save, (future, future))
+        crash = state.get("state") == "crashed" or (state.get("state") == "restarting" and not str(state.get("message")).startswith("planned"))
+        os.environ["FLUX_START_AFTER_CRASH"] = "1" if crash and why == "start" else "0"
+        self.addCleanup(os.environ.pop, "FLUX_START_AFTER_CRASH", None)
+        os.makedirs(os.path.dirname(self.vs.CRASH_BACKUP), exist_ok=True)
+        self.vs.cmd_backup([why])
+        # The new backup is the newest one from now on, whatever the clock says.
+        for i, b in enumerate(sorted(os.listdir(self.vs.BACKUP_DIR))):
+            os.utime(os.path.join(self.vs.BACKUP_DIR, b), (future + i, future + i))
+
+    def test_a_crash_loop_keeps_one_backup_and_never_rotates_the_older_ones_away(self):
+        self._backups([(f"20261201-0{i}0000-every-6h.tar.gz", 10) for i in range(8)])
+        self._crash_loop_world()
+        before = set(os.listdir(self.vs.BACKUP_DIR))
+        crash = {"state": "restarting", "message": "the server ended on its own (exit 0)"}
+        for _ in range(11):
+            self._start(crash)
+        self._start({"state": "crashed", "message": "The server keeps stopping"})
+        left = set(os.listdir(self.vs.BACKUP_DIR))
+        # Only the oldest made room for the first after-crash backup (FLUX_BACKUP_KEEP=8); the
+        # next eleven took its place.
+        self.assertEqual(len(left), 8)
+        self.assertEqual(len(before & left), 7)
+        self.assertNotIn("20261201-000000-every-6h.tar.gz", left)
+        self.assertEqual(len([n for n in left if n.endswith("-start.tar.gz")]), 1)
+
+    def test_a_planned_start_or_a_periodic_backup_ends_the_run_of_crashes(self):
+        self._crash_loop_world()
+        os.makedirs(self.vs.BACKUP_DIR, exist_ok=True)
+        crash = {"state": "restarting", "message": "the server ended on its own (exit 0)"}
+        self._start(crash)
+        self._start(crash)
+        self.assertEqual(len(os.listdir(self.vs.BACKUP_DIR)), 1)
+        self._start({"state": "running"}, why="every-6h")
+        self.assertFalse(os.path.exists(self.vs.CRASH_BACKUP))
+        self._start(crash)
+        self._start(crash)
+        self.assertEqual(len(os.listdir(self.vs.BACKUP_DIR)), 3)
+        self._start({"state": "restarting", "message": "planned: the update to Vintage Story 1.22.8"})
+        self._start(crash)
+        self.assertEqual(len(os.listdir(self.vs.BACKUP_DIR)), 5)
+
+    def test_a_before_restore_backup_is_never_replaced(self):
+        self._crash_loop_world()
+        self._backups([("20261201-000000-before-restore.tar.gz", 10)])
+        self.vs.write_json(self.vs.CRASH_BACKUP, {"file": "20261201-000000-before-restore.tar.gz"})
+        self._start({"state": "restarting", "message": "the server ended on its own (exit 0)"})
+        self.assertIn("20261201-000000-before-restore.tar.gz", os.listdir(self.vs.BACKUP_DIR))
+        self.assertEqual(len(os.listdir(self.vs.BACKUP_DIR)), 2)
+
+    def test_a_failed_crash_backup_keeps_the_one_it_was_to_replace(self):
+        self._crash_loop_world()
+        with open(self.save, "w") as f:
+            f.write("x" * 50)
+        self._backups([("20261201-000000-every-6h.tar.gz", 100), ("20261201-010000-start.tar.gz", 100)])
+        self.vs.write_json(self.vs.CRASH_BACKUP, {"file": "20261201-010000-start.tar.gz"})
+        real_du, real_tar = self.vs.shutil.disk_usage, self.vs.tarfile.open
+        self.addCleanup(setattr, self.vs.shutil, "disk_usage", real_du)
+        self.addCleanup(setattr, self.vs.tarfile, "open", real_tar)
+        self.vs.shutil.disk_usage = lambda _p: type("U", (), {"free": 10 ** 12, "total": 400})()
+        self.vs.BACKUP_RESERVE_BYTES = 0
+
+        def no_space(*_a, **_k):
+            raise OSError(28, "No space left on device")
+        self.vs.tarfile.open = no_space
+        with self.assertRaises(OSError):
+            self.vs.make_backup("start", False, replaces="20261201-010000-start.tar.gz", crash=True)
+        self.assertIn("20261201-010000-start.tar.gz", os.listdir(self.vs.BACKUP_DIR))
+
+    def test_a_crash_backup_older_than_the_run_window_is_kept(self):
+        self._backups([("20261201-010000-start.tar.gz", 10)])
+        self.vs.write_json(self.vs.CRASH_BACKUP, {"file": "20261201-010000-start.tar.gz"})
+        b = self.vs.list_backups()
+        self.assertEqual(self.vs.crash_backup_to_replace(b, True, now=b[0]["created"] + 3600), "20261201-010000-start.tar.gz")
+        self.assertIsNone(self.vs.crash_backup_to_replace(b, True, now=b[0]["created"] + 7 * 3600))
+        self.assertIsNone(self.vs.crash_backup_to_replace(b, False))
+
+    def test_a_backup_from_the_panel_ends_the_run_of_crashes(self):
+        self._crash_loop_world()
+        with open(self.save, "w") as f:
+            f.write("x")
+        os.makedirs(self.vs.BACKUP_DIR, exist_ok=True)
+        self.vs.write_json(self.vs.CRASH_BACKUP, {"file": "20261201-010000-start.tar.gz"})
+        self.vs.make_backup("manual", False)
+        self.assertFalse(os.path.exists(self.vs.CRASH_BACKUP))
+
     def test_the_panel_is_told_where_the_backups_are(self):
         self.assertEqual(self.vs.backup_dir_for_panel(), "server/backups")
 

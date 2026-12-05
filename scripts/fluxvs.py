@@ -1521,16 +1521,18 @@ def cmd_layout(_args):
     return 0
 
 
-def trim_backups_to_budget(protect=None, extra=0):
+def trim_backups_to_budget(protect=None, extra=0, replaces=None):
     """Delete the oldest backups while they (plus `extra`, the one about to be made) take more
-    than BACKUP_VOLUME_SHARE of the volume. The newest, a before-restore and `protect` stay."""
+    than BACKUP_VOLUME_SHARE of the volume. The newest, a before-restore and `protect` stay.
+    `replaces`, the one the new backup takes the place of, is not counted (it goes once the new
+    one is written) and never deleted here: if the write fails, it is still there."""
     budget = int(shutil.disk_usage(BACKUP_DIR).total * BACKUP_VOLUME_SHARE)
     backups = list_backups()
-    used = sum(b["size"] for b in backups) + extra
+    used = sum(b["size"] for b in backups if b["file"] != replaces) + extra
     for old in reversed(backups[1:]):
         if used <= budget:
             break
-        if old["label"] == "before-restore" or old["file"] == protect:
+        if old["label"] == "before-restore" or old["file"] in (protect, replaces):
             continue
         os.remove(os.path.join(BACKUP_DIR, old["file"]))
         used -= old["size"]
@@ -1565,7 +1567,11 @@ def make_room_for_backup(need, protect=None):
         log(f"backup space: removed {old['file']} to make room for a new one")
 
 
-def make_backup(why, live, protect=None):
+def make_backup(why, live, protect=None, replaces=None, crash=False):
+    """A backup of the current world. `replaces` names a backup this one takes the place of: it
+    is deleted once the new one is written, before the rotation counts, so it never pushes an
+    older backup out. `crash`: this is the start backup after a crash, remembered so the next one
+    can replace it; any other backup ends the run of crashes."""
     save = current_save()
     src = os.path.join(SAVES, save)
     if not os.path.exists(src):
@@ -1573,7 +1579,9 @@ def make_backup(why, live, protect=None):
     os.makedirs(BACKUP_DIR, exist_ok=True)
     _link_game_backups()
     clean_stale_backup_files()
-    trim_backups_to_budget(protect, int((list_backups() or [{"size": 0}])[0]["size"] * 1.1))
+    if replaces == protect:
+        replaces = None
+    trim_backups_to_budget(protect, int((list_backups() or [{"size": 0}])[0]["size"] * 1.1), replaces)
     make_room_for_backup(backup_space_needed(src, live), protect)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     label = re.sub(r"[^a-z0-9]+", "-", str(why).lower()).strip("-")[:30] or "manual"
@@ -1609,6 +1617,13 @@ def make_backup(why, live, protect=None):
             os.remove(part)
         if copy and os.path.exists(copy):
             os.remove(copy)
+    if replaces and replaces != os.path.basename(out_path) and os.path.exists(os.path.join(BACKUP_DIR, replaces)):
+        os.remove(os.path.join(BACKUP_DIR, replaces))
+        log(f"replaced {replaces}: the server is restarting after crashes, so the older backups are kept")
+    if crash:
+        write_json(CRASH_BACKUP, {"file": os.path.basename(out_path)})
+    elif os.path.exists(CRASH_BACKUP):
+        os.remove(CRASH_BACKUP)
     keep = int(os.environ.get("FLUX_BACKUP_KEEP", "8") or 8)
     for old in list_backups()[keep:]:
         # A backup made before a restore is never rotated away by the next ones.
@@ -1626,13 +1641,49 @@ def backup_is_current(save_path, backups):
     return all(os.path.getmtime(p) <= newest for p in (save_path, save_path + "-wal") if os.path.exists(p))
 
 
+# The backup made on the start that follows a crash. The next start after a crash replaces it
+# instead of adding one: a server crashing on every join (a damaged chunk, measured 11 times in a
+# day) made a start backup each time and rotated every backup from before the damage away.
+CRASH_BACKUP = os.path.join(FLUX_DIR, "crash-backup.json")
+# A crash backup older than this is kept, not replaced: a clean copy from an unrelated crash
+# hours earlier must not be overwritten by the first one of a later crash loop.
+CRASH_RUN_SECONDS = 6 * 3600
+
+
+def start_follows_crash(environ=None):
+    """True when the supervisor says this start follows a server that ended on its own
+    (FLUX_START_AFTER_CRASH=1: an unplanned end, flux_restart_counts, or a container that gave up
+    with 42 and was started again). state.json cannot tell: the install step rewrites it at every
+    start."""
+    return str((environ if environ is not None else os.environ).get("FLUX_START_AFTER_CRASH", "")) == "1"
+
+
+def crash_backup_to_replace(backups, crash, now=None):
+    """The backup a start after a crash takes the place of: the previous after-crash backup,
+    only while it is still the newest one (a periodic, manual or normal start backup since then
+    ends the run of crashes, and everything older is kept) and younger than CRASH_RUN_SECONDS."""
+    if not crash or not backups:
+        return None
+    rec = read_json(CRASH_BACKUP, {})
+    prev = rec.get("file") if isinstance(rec, dict) else None
+    newest = backups[0]
+    if prev and newest["file"] == prev and newest["label"] != "before-restore" \
+            and (now or time.time()) - newest["created"] < CRASH_RUN_SECONDS:
+        return prev
+    return None
+
+
 def cmd_backup(args):
     why = args[0] if args else "start"
     live = running() and (read_json(STATE_FILE, {}) or {}).get("state") == "running"
-    if backup_is_current(os.path.join(SAVES, current_save()), list_backups()):
+    backups = list_backups()
+    crash = why == "start" and start_follows_crash()
+    if backup_is_current(os.path.join(SAVES, current_save()), backups):
         return 0
+    replaces = crash_backup_to_replace(backups, crash)
+    pending = (read_json(RESTORE, {}) or {}).get("file")
     try:
-        name = make_backup(why, live)
+        name = make_backup(why, live, protect=pending, replaces=replaces, crash=crash)
         log(f"backup ({why}): {backup_dir_for_panel() or BACKUP_DIR}/{name}")
     except Fail as e:
         log(f"backup ({why}) skipped: {e}")
