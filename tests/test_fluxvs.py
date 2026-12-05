@@ -525,6 +525,42 @@ class Backups(Base):
         self.assertIn("20261201-000000-before-restore.tar.gz", os.listdir(self.vs.BACKUP_DIR))
         self.assertEqual(len(os.listdir(self.vs.BACKUP_DIR)), 2)
 
+    def test_a_failed_crash_backup_keeps_the_one_it_was_to_replace(self):
+        self._crash_loop_world()
+        with open(self.save, "w") as f:
+            f.write("x" * 50)
+        self._backups([("20261201-000000-every-6h.tar.gz", 100), ("20261201-010000-start.tar.gz", 100)])
+        self.vs.write_json(self.vs.CRASH_BACKUP, {"file": "20261201-010000-start.tar.gz"})
+        real_du, real_tar = self.vs.shutil.disk_usage, self.vs.tarfile.open
+        self.addCleanup(setattr, self.vs.shutil, "disk_usage", real_du)
+        self.addCleanup(setattr, self.vs.tarfile, "open", real_tar)
+        self.vs.shutil.disk_usage = lambda _p: type("U", (), {"free": 10 ** 12, "total": 400})()
+        self.vs.BACKUP_RESERVE_BYTES = 0
+
+        def no_space(*_a, **_k):
+            raise OSError(28, "No space left on device")
+        self.vs.tarfile.open = no_space
+        with self.assertRaises(OSError):
+            self.vs.make_backup("start", False, replaces="20261201-010000-start.tar.gz", crash=True)
+        self.assertIn("20261201-010000-start.tar.gz", os.listdir(self.vs.BACKUP_DIR))
+
+    def test_a_crash_backup_older_than_the_run_window_is_kept(self):
+        self._backups([("20261201-010000-start.tar.gz", 10)])
+        self.vs.write_json(self.vs.CRASH_BACKUP, {"file": "20261201-010000-start.tar.gz"})
+        b = self.vs.list_backups()
+        self.assertEqual(self.vs.crash_backup_to_replace(b, True, now=b[0]["created"] + 3600), "20261201-010000-start.tar.gz")
+        self.assertIsNone(self.vs.crash_backup_to_replace(b, True, now=b[0]["created"] + 7 * 3600))
+        self.assertIsNone(self.vs.crash_backup_to_replace(b, False))
+
+    def test_a_backup_from_the_panel_ends_the_run_of_crashes(self):
+        self._crash_loop_world()
+        with open(self.save, "w") as f:
+            f.write("x")
+        os.makedirs(self.vs.BACKUP_DIR, exist_ok=True)
+        self.vs.write_json(self.vs.CRASH_BACKUP, {"file": "20261201-010000-start.tar.gz"})
+        self.vs.make_backup("manual", False)
+        self.assertFalse(os.path.exists(self.vs.CRASH_BACKUP))
+
     def test_the_panel_is_told_where_the_backups_are(self):
         self.assertEqual(self.vs.backup_dir_for_panel(), "server/backups")
 
